@@ -175,7 +175,7 @@ test("restart restores visible raw references before guarded prune and a real lo
   engine.ensurePruneGuard();
   // The restart case requires an uninterrupted read, including revalidation
   // during the real cut. Round 18 separately exercises two discarded reads.
-  const watch = recoveryClock(t, h.root, "long");
+  const watch = recoveryClock(t, sessionDir(h.root, f.session.id), "long");
   try {
     assert.doesNotThrow(() => ctx.toolResultPruner.pruneSession(f.session));
     assert.equal(h.pruneCalls, 1);

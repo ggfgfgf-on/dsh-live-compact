@@ -11,7 +11,7 @@ import { captureOwnedToolResult, contentHash, pointerFor, PRUNE_MARKER, rawName,
 import { acquireExclusiveClaimChain, appendDecision, bumpSessionRawPinEpoch, canAdoptPreMetaRaw, claimSharedSessionOwner, clearSessionCutPending, dirSupportsHardlinks, inspectLinklessMarkers, isLiveInProcessPendingBackup, listShadowEntries, lookupStrandedWxi, readSessionRawPinSeq, recordSessionRawPin, recoverTimedOutShadowWorker, registerActiveShadowWorkerOwner, registerLivePendingBackup, releaseExclusiveClaim, resetShadowAccessState, rotateShadow, saveShadowTransaction, shadowAccessFused, shadowFileBody, shadowFileIdentity, shadowRawPinBusBuffer, unregisterActiveShadowWorkerOwner, unregisterLivePendingBackup, win32Tool, withShadowRoot, writeShadowFile } from "../shadow.js";
 import { fixture, runtime } from "./helpers/runtime.mjs";
 import { windowsAclCall } from "./helpers/windows-acl.mjs";
-import { recoveryClock } from "./helpers/recovery-clock.mjs";
+import { ancestorClock, recoveryClock } from "./helpers/recovery-clock.mjs";
 
 const provider = "commandcode";
 const model = "native-test-model";
@@ -4703,7 +4703,7 @@ test("Round 18 invariants: linkless partial-write keeps peer-pinned prefix, Wind
   const rootB6 = `${h6.root}-r18-b`;
   mkdirSync(join(rootB6, f6.session.id), { recursive: true, mode: 0o700 });
   const savedShadow6 = process.env.SPINE_SHADOW_DIR;
-  const watch = recoveryClock(t, h6.root, "short-0", 2);
+  const watch = recoveryClock(t, join(h6.root, f6.session.id), "short-0", 2);
   try {
     process.env.SPINE_SHADOW_DIR = rootB6;
     eng6.recoverVisibleRaw(f6.session);
@@ -6420,6 +6420,30 @@ test("Round 24 invariants: owned guard refuses extending unmarked original (incl
   assert.equal(rawSeenWrites8, 1, "limit=1 first batch must write at most 1 refused entry instead of scanning all permanent refusals");
 });
 
+test("cold recovery freezes intermediate multi-hop parents and changes only the shared clock once", t => {
+  const { root } = runtime(t);
+  const middle = join(root, "middle"), shared = join(root, "shared");
+  const shadow = join(shared, "shadow"), session = join(shadow, "session");
+  mkdirSync(middle);
+  mkdirSync(session, { recursive: true });
+  const alias = join(root, "alias"), hop = join(middle, "hop");
+  fs.symlinkSync(shared, hop, "junction");
+  fs.symlinkSync(hop, alias, "junction");
+  let tick = 100n;
+  const clock = ancestorClock(join(alias, "shadow", "session"), () => tick > 100n);
+  const read = fn => clock((path, options) => Object.assign(fn(path, options), { ctimeNs: tick }));
+  const stat = read(fs.statSync), lstat = read(fs.lstatSync);
+  const opts = { bigint: true };
+  assert.equal(lstat(middle, opts).ctimeNs, 100n);
+  assert.equal(stat(alias, opts).ctimeNs, 100n);
+  for (tick of [110n, 120n, 130n]) {
+    assert.equal(stat(middle, opts).ctimeNs, 100n);
+    assert.equal(lstat(shared, opts).ctimeNs, 101n);
+    assert.equal(stat(hop, opts).ctimeNs, 101n);
+    for (const path of [shadow, session, hop]) assert.equal(lstat(path, opts).ctimeNs, tick);
+  }
+});
+
 test("Round 25 invariants: digest-certified .wx blocks extending complete/empty raw, surviving meta without raw fails closed, shared unmarked conflict refuses permanently, depth-1025 provenance never reverses, post-summary unverified schedules retry, release-time tombstone lets peer chain immediately, cold recovery avoids verifiedRaw reopen & tracks physical aliases, standalone worker registers live owner, limit=1 bounds cross-session & cached-retryable passes", async (t) => {
   // 1. Dead .wx-* carrying digest of complete "OK" or empty "" MUST refuse longer prefix replay as duplicate-tool-call-id!
   const h1 = runtime(t);
@@ -6613,22 +6637,42 @@ test("Round 25 invariants: digest-certified .wx blocks extending complete/empty 
   // Add non-replace PRUNE_MARKER so inspectVisibleSurface needs the original text:
   const longData7 = f7.session.eventAt(f7.longRound[1]).data;
   f7.add("tool/result", { ...longData7, message: { ...longData7.message, content: [{ type: "text", text: PRUNE_MARKER }] } }, 100);
-  const watch = recoveryClock(t, h7.root, "long");
+  const stable = h7.engine({}, "local").engine;
+  const watch = recoveryClock(t, sDir7, "long");
+  try {
+    stable.recoverVisibleRaw(f7.session);
+    assert.equal(watch.opens, 1, "stable recovery must not reopen raw via verifiedRaw");
+    assert.equal(stable.rawSeen.get(stable.rawKey(f7.session, "long"))?.ok, true);
+  } finally { watch.restore(); }
+  const inspect7 = t.mock.method(eng7, "inspectVisibleSurface");
+  const opens7 = [];
+  const origOpen7 = fs.openSync;
+  const openM7 = t.mock.method(fs, "openSync", (p, ...rest) => {
+    if (basename(String(p)) === rawName("long")) opens7.push(new Error().stack);
+    return origOpen7(p, ...rest);
+  });
+  const clock7 = ancestorClock(sDir7, () => opens7.length > 0);
+  const stat7 = t.mock.method(fs, "statSync", clock7(fs.statSync));
+  const lstat7 = t.mock.method(fs, "lstatSync", clock7(fs.lstatSync));
+  syncBuiltinESMExports();
   try {
     eng7.recoverVisibleRaw(f7.session);
-    assert.equal(watch.opens, 1, "stable recovery must not reopen raw via verifiedRaw");
-    assert.equal(eng7.rawSeen.get(eng7.rawKey(f7.session, "long"))?.ok, true);
-    if (process.platform !== "linux") {
-      const { engine } = h7.engine({}, "local");
-      watch.changes = 1;
-      watch.opens = 0;
-      engine.recoverVisibleRaw(f7.session);
-      assert.equal(watch.opens, 2, "one higher ancestor change discards exactly one read");
-      assert.equal(engine.rawSeen.get(engine.rawKey(f7.session, "long"))?.ok, true);
-    }
   } finally {
-    watch.restore();
+    openM7.mock.restore();
+    stat7.mock.restore();
+    lstat7.mock.restore();
+    inspect7.mock.restore();
+    syncBuiltinESMExports();
   }
+  assert.equal(opens7.length, process.platform === "linux" ? 1 : 2);
+  for (const stack of opens7) {
+    assert.match(stack, /\breadExistingSafe\b[\s\S]*\breadRawToolResult\b/);
+    assert.doesNotMatch(stack, /\bverifiedRaw\b/);
+  }
+  const inspections7 = inspect7.mock.calls.filter(call => call.arguments[0] === "long");
+  assert.equal(inspections7.length, 1);
+  assert.equal(inspections7[0].arguments[4], longText7, "cold recovery must pass freshText to surface inspection");
+  assert.equal(eng7.rawSeen.get(eng7.rawKey(f7.session, "long"))?.ok, true);
   // Symlink passed directly to verifiedRaw must be rejected via O_NOFOLLOW without following!
   const symTarget7 = join(h7.root, "outside-verified.txt");
   writeFileSync(symTarget7, longText7, { mode: 0o600 });
